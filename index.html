@@ -86,6 +86,24 @@
 <script>
 const GAS_URL = 'https://script.google.com/macros/s/AKfycbw2DXaTVoX5cgUZjQrGlpx7tQ1-gwcYYB85eY8MElo2oaqBIxCsjVfL7yMiM8uuUw9YxA/exec';
 const LIFF_ID = '2010274217-XNFGkzxL';
+// ⚡ Edge (Supabase) แทน GAS · 2026-10-14 — order-jobs (งานว่าง + กดรับงาน) · driver-form getPlateOptions (หางว่าง/รถว่าง)
+//    อ่าน: Edge ก่อน พัง/ช้าเกิน 10 วิ → GAS · กดรับงาน: Edge ก่อน · Edge ตอบ 5xx ก่อนเขียน (safeRetry) → GAS
+//    ฉุกเฉิน: app_config JOBS_CLAIM_VIA=gas (ทั้งระบบ) · ?edgej=0 (เครื่องนี้ใช้ GAS ล้วน) / ?edgej=1 กลับ
+const EDGE_JOBS_URL = 'https://abihhdjcrbvwlkzwvjio.supabase.co/functions/v1/order-jobs';
+const EDGE_DRVFORM_URL = 'https://abihhdjcrbvwlkzwvjio.supabase.co/functions/v1/driver-form';
+let CLAIM_VIA = 'gas';   // ตั้งจากผลโหลดงานว่าง (Edge ส่ง claimVia มา · โหลดจาก GAS = gas)
+function edgeOn() {
+  try {
+    const qv = new URLSearchParams(location.search).get('edgej');
+    if (qv === '0' || qv === '1') localStorage.setItem('ssb_jobs_edge', qv);
+    return localStorage.getItem('ssb_jobs_edge') !== '0';
+  } catch (e) { return true; }
+}
+function fetchT(url, opt, ms) {
+  const ac = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+  const t = ac ? setTimeout(function () { ac.abort(); }, ms) : null;
+  return fetch(url, Object.assign({}, opt || {}, ac ? { signal: ac.signal } : {})).finally(function () { if (t) clearTimeout(t); });
+}
 
 const ICONS = {
   truck: '<path d="M14 18V6a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v11a1 1 0 0 0 1 1h2"/><path d="M15 18H9"/><path d="M19 18h2a1 1 0 0 0 1-1v-3.65a1 1 0 0 0-.22-.624l-3.48-4.35A1 1 0 0 0 17.52 8H14"/><circle cx="17" cy="18" r="2"/><circle cx="7" cy="18" r="2"/>',
@@ -166,7 +184,14 @@ let PLATE_EXTRA = null, PLATE_EXTRA_P = null;
 function loadPlateExtras() {
   if (PLATE_EXTRA_P) return PLATE_EXTRA_P;
   const j = function (a) { return fetch(GAS_URL + '?action=' + a).then(function (r) { return r.json(); }).catch(function () { return {}; }); };
-  PLATE_EXTRA_P = Promise.all([j('getAvailableTrailerChildren'), j('getAvailableVehicles')]).then(function (rs) {
+  const gas = function () { return Promise.all([j('getAvailableTrailerChildren'), j('getAvailableVehicles')]); };
+  // Edge driver-form getPlateOptions = 2 action นี้รวมก้อน (ผลเหมือน GAS) · พัง → GAS
+  const edge = edgeOn()
+    ? fetchT(EDGE_DRVFORM_URL + '?action=getPlateOptions', null, 10000).then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+        .then(function (o) { if (!o || !o.ok) throw new Error('not ok'); return [{ success: true, children: o.children || [] }, { success: true, groups: o.groups || [] }]; })
+        .catch(function (e) { console.warn('getPlateOptions Edge → GAS', e); return gas(); })
+    : gas();
+  PLATE_EXTRA_P = edge.then(function (rs) {
     PLATE_EXTRA = { children: rs[0].children || [], groups: rs[1].groups || [] };
     if (!rs[0].success && !rs[1].success) PLATE_EXTRA_P = null;   // พังทั้งคู่ → เปิดใหม่ครั้งหน้าลองโหลดอีก
     return PLATE_EXTRA;
@@ -549,17 +574,26 @@ async function confirmClaim(orderId) {
   btn.innerHTML = '<svg class="spin" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="12" cy="12" r="10" stroke-opacity="0.25"/><path d="M12 2a10 10 0 0 1 10 10"/></svg> กำลังบันทึก...';
 
   try {
-    const res = await fetch(GAS_URL, {
-      method: 'POST',
-      body: JSON.stringify({
-        action: 'claimJob',
-        userId: window._userId,
-        orderId: orderId,
-        plate: SELECTED_PLATE
-      })
+    const payload = JSON.stringify({
+      action: 'claimJob',
+      userId: window._userId,
+      orderId: orderId,
+      plate: SELECTED_PLATE
     });
-
-    const text = await res.text();
+    let text = null;
+    if (edgeOn() && CLAIM_VIA === 'edge') {
+      // เน็ตหลุดระหว่างส่ง → ไม่ส่งซ้ำที่ GAS (อาจรับไปแล้ว) ตกไป catch ข้างล่าง (รีเฟรชรายการให้ดูเอง)
+      const er = await fetchT(EDGE_JOBS_URL, { method: 'POST', body: payload }, 20000);
+      const et = await er.text();
+      let ej = null; try { ej = JSON.parse(et); } catch (x) {}
+      if (er.ok && ej) text = et;
+      else if (ej && ej.safeRetry === false) text = et;   // เขียนไปแล้วบางส่วน → ห้ามส่งซ้ำ
+      else console.warn('claimJob Edge → GAS', et.slice(0, 200));
+    }
+    if (text === null) {
+      const res = await fetch(GAS_URL, { method: 'POST', body: payload });
+      text = await res.text();
+    }
     let data = null;
 
     try {
@@ -644,8 +678,19 @@ async function loadJobs(isRefresh) {
   if (isRefresh && btn) btn.querySelector('.refresh-icon').classList.add('spin');
 
   try {
-    const res = await fetch(GAS_URL + '?action=getAvailableJobs&userId=' + window._userId);
-    const data = await res.json();
+    let data = null;
+    if (edgeOn()) {
+      try {
+        const er = await fetchT(EDGE_JOBS_URL + '?action=getAvailableJobs&userId=' + encodeURIComponent(window._userId), null, 10000);
+        if (er.ok) { data = await er.json(); if (!data || !data.success) data = null; }
+      } catch (x) { console.warn('getAvailableJobs Edge → GAS', x); }
+    }
+    if (data) CLAIM_VIA = data.claimVia === 'gas' ? 'gas' : 'edge';
+    else {
+      CLAIM_VIA = 'gas';
+      const res = await fetch(GAS_URL + '?action=getAvailableJobs&userId=' + window._userId);
+      data = await res.json();
+    }
 
     if (!data.success) {
       document.querySelector('.max-w-2xl').insertAdjacentHTML('beforeend',
