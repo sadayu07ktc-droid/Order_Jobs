@@ -407,6 +407,16 @@ function clearJobFilter() {
   render();
 }
 
+function jobLocked(job) { return !!(job && job.lockUntil && Date.now() < Number(job.lockUntil)); }
+let UNLOCK_TIMER = null;
+function scheduleUnlock() {   // ถึงเวลาปล่อยงาน (18:00 / 19:15) → โหลดรายการใหม่เอง · หน่วงสุ่ม 1–5 วิ ไม่ให้ทุกเครื่องยิงพร้อมกัน
+  clearTimeout(UNLOCK_TIMER);
+  const next = JOBS.map(function(j) { return Number(j.lockUntil) || 0; }).filter(function(t) { return t > Date.now(); }).sort(function(a, b) { return a - b; })[0];
+  if (!next) return;
+  const wait = Math.min(next - Date.now() + 1000 + Math.floor(Math.random() * 4000), 6 * 3600000);
+  UNLOCK_TIMER = setTimeout(function() { loadJobs(true); }, wait);
+}
+
 function jobCardHtml(job) {
   const claimed = CLAIMED_IDS.has(job.orderId);
 
@@ -452,11 +462,16 @@ function jobCardHtml(job) {
     h += '<p class="text-xs bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 text-amber-800 flex items-start gap-1.5">' + icon("calendar", 13, "mt-0.5 shrink-0") + escapeHtml(job.note) + '</p>';
   }
 
+  // ⏰ 18 ธ.ค. เวลาปล่อยงานวันพรุ่งนี้ — Edge ส่ง lockUntil (epoch ms) มา · ปุ่มปลดเองเมื่อถึงเวลา (หน้าโหลดรายการใหม่ตอนนั้น)
+  const locked = !claimed && jobLocked(job);
+  if (locked && job.lockText) {
+    h += '<p class="text-xs bg-sky-50 border border-sky-200 rounded-lg px-3 py-2 text-sky-800 whitespace-pre-line">' + escapeHtml(job.lockText) + '</p>';
+  }
   h += '<div class="grid grid-cols-2 gap-2 mt-1">';
   h += '<button onclick="openNavigate(\'' + escapeHtml(job.orderId) + '\')" class="py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white font-semibold text-sm transition-colors flex items-center justify-center gap-2">' + icon("navigation", 16) + 'นำทาง</button>';
-  h += '<button onclick="openClaimModal(\'' + escapeHtml(job.orderId) + '\')" ' + (claimed ? 'disabled' : '') +
-    ' class="py-2.5 rounded-xl ' + (claimed ? 'bg-stone-200 text-stone-500' : 'bg-emerald-600 hover:bg-emerald-700 text-white') + ' font-semibold text-sm transition-colors flex items-center justify-center gap-2">' +
-    icon("check", 16) + (claimed ? 'รับแล้ว' : 'รับงานนี้') + '</button>';
+  h += '<button onclick="openClaimModal(\'' + escapeHtml(job.orderId) + '\')" ' + (claimed || locked ? 'disabled' : '') +
+    ' class="py-2.5 rounded-xl ' + (claimed || locked ? 'bg-stone-200 text-stone-500' : 'bg-emerald-600 hover:bg-emerald-700 text-white') + ' font-semibold text-sm transition-colors flex items-center justify-center gap-2">' +
+    (locked ? escapeHtml(job.lockBtn || '🔒 ยังไม่เปิดรับ') : icon("check", 16) + (claimed ? 'รับแล้ว' : 'รับงานนี้')) + '</button>';
   h += '</div>';
 
   h += '</div></div>';
@@ -604,6 +619,12 @@ async function confirmClaim(orderId) {
       };
     }
 
+    if (data && !data.success && /^RELEASE_/.test(data.code || '')) {   // ⏰ ยังไม่ถึงเวลาปล่อยงาน / ครบโควตา
+      closeModal();
+      showToast(data.error, 'warn', 7000);
+      loadJobs(false);
+      return;
+    }
     if (!data || !data.success) {
       showToast('❌ ' + ((data && data.error) || 'รับงานไม่สำเร็จ'), 'err');
       return;
@@ -649,14 +670,15 @@ async function confirmClaim(orderId) {
   }
 }
 
-function showToast(msg, type) {
+function showToast(msg, type, ms) {
   const colors = { ok: 'bg-emerald-600', err: 'bg-red-500', warn: 'bg-amber-500' };
   const el = document.getElementById('toast');
   el.className = 'fixed bottom-4 left-1/2 -translate-x-1/2 z-50 ' + (colors[type] || colors.ok) + ' text-white text-sm font-medium px-4 py-2.5 rounded-xl shadow-lg max-w-[90vw] text-center scale-pop';
   el.textContent = msg;
   el.classList.remove('hidden');
   clearTimeout(window._toastTimer);
-  window._toastTimer = setTimeout(function() { el.classList.add('hidden'); }, 3200);
+  el.style.whiteSpace = 'pre-line';
+  window._toastTimer = setTimeout(function() { el.classList.add('hidden'); }, ms || 3200);
 }
 
 async function init() {
@@ -710,6 +732,7 @@ async function loadJobs(isRefresh) {
     rebuildJobMarkers();
     placeDriverMarker();
     render();
+    scheduleUnlock();
     document.getElementById('loading').style.display = 'none';
   } catch (e) {
     console.error(e);
